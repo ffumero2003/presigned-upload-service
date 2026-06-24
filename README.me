@@ -1,0 +1,140 @@
+# Pre-Signed URL Upload Service
+
+A small backend that issues **time-limited signed URLs** so a client uploads files **directly into a private Google Cloud Storage bucket**, then notifies the backend — which verifies the upload and records its metadata.
+
+The bucket never goes public, and the file bytes never pass through the API. The API only issues permission and records what landed.
+
+This is the same shape as a connector pipeline: **client → upload to storage → notify backend → backend processes.**
+
+---
+
+## The flow
+
+```
+   ┌────────┐   1. POST /upload-url        ┌──────────────┐
+   │        │  ───────────────────────────▶│              │
+   │        │   { filename }               │   Flask API  │
+   │        │                              │              │
+   │        │   ◀─────────────────────────  │  - signs URL │
+   │ Client │      signed PUT URL + expiry │  - records   │
+   │        │                              │    metadata  │
+   │        │                              └──────┬───────┘
+   │        │                                     │ (verifies via
+   │        │   2. PUT file (direct)              │  blob.exists)
+   │        │  ─────────────────────────────────┐ │
+   │        │                                    ▼ ▼
+   │        │                          ┌────────────────────┐
+   │        │  ◀───── 200 OK ───────── │  Private GCS bucket │
+   │        │                          └────────────────────┘
+   │        │
+   │        │   3. POST /complete
+   │        │  ───────────────────────────▶  (backend verifies
+   └────────┘      { filename }                object exists,
+                                                records metadata)
+```
+
+The big file travels **client → bucket** on its own lane. The API only ever handles small messages: the signed URL going out, and the "done" notification coming back.
+
+---
+
+## Endpoints
+
+| Method | Path          | Purpose                                                        |
+|--------|---------------|---------------------------------------------------------------|
+| POST   | `/upload-url` | Issue a time-limited PUT signed URL for a given filename.      |
+| POST   | `/complete`   | Client notifies "done"; backend verifies the object + records.|
+| GET    | `/files`      | List recorded uploads (in-memory).                            |
+
+### Example
+
+```bash
+# 1. Ask for a signed URL
+curl -X POST http://127.0.0.1:5000/upload-url \
+  -H "Content-Type: application/json" \
+  -d '{"filename": "report.pdf"}'
+
+# → { "upload_url": "https://storage.googleapis.com/...", "expires_in_minutes": 15 }
+
+# 2. Upload the file directly to the bucket using that URL
+curl -X PUT --upload-file report.pdf "PASTE_UPLOAD_URL_HERE"
+
+# 3. Tell the backend it's done
+curl -X POST http://127.0.0.1:5000/complete \
+  -H "Content-Type: application/json" \
+  -d '{"filename": "report.pdf"}'
+
+# → { "status": "recorded", "file": { "filename": "report.pdf", "uploaded_at": "..." } }
+```
+
+---
+
+## Design decisions (the "why")
+
+### Why upload direct-to-bucket instead of routing through the API?
+Routing the file through the API means every byte of every upload travels into the server and back out to storage. The server's bandwidth, memory, and time are consumed during the transfer, and it becomes a bottleneck under load. Issuing a signed URL offloads the heavy transfer to a direct **client → storage** path. The API stays light because it only hands out permission and records metadata — it scales no matter how large the files get.
+
+### Why a private bucket + TTL?
+This is **least-privilege + time-boxed access.** The bucket is default-deny: nothing is reachable without a valid signed URL. Each URL is scoped to **one operation (PUT) on one object**, and it expires after a short window (15 minutes here). If a URL leaks, it is useless within minutes and only ever allowed a single write to a single file. Public buckets give no such control — anyone could read or overwrite anything.
+
+### Why verify on `/complete` instead of trusting the client?
+The client *claims* it uploaded, but the backend confirms with `blob.exists()` — a real call to GCS — before recording anything. A request for an object that was never uploaded returns `404`. The backend never blindly trusts the client's word.
+
+### ETL/contract framing
+The signed URL is effectively a **contract**: it specifies exactly the object path, the allowed verb, and the expiry, all cryptographically signed. GCS verifies that contract on every request. Nothing secret travels in the URL — only verifiable proof that the service authorized those exact terms.
+
+---
+
+## How signing works (under the hood)
+The service account has a **private/public key pair**. The API signs the URL's terms (path + verb + expiry) with the **private key** (held only in `signer-key.json`). When the request reaches GCS, GCS verifies the signature using the account's **public key**, which it already holds. Any tampering — a changed filename, a stretched expiry — breaks the signature and the request is rejected. The private key never leaves the server; no credentials are exposed to the client.
+
+---
+
+## S3 / AWS equivalent
+The same pattern exists on AWS S3, under a different name:
+
+| Concept            | GCS (this project)              | AWS S3                              |
+|--------------------|---------------------------------|-------------------------------------|
+| The signed link    | "signed URL"                    | "pre-signed URL"                    |
+| Generate it (Python)| `blob.generate_signed_url(...)`| `boto3` `generate_presigned_url(...)`|
+
+Same mechanism (a time-limited, signed, single-operation URL into private storage), different vocabulary and SDK.
+
+---
+
+## Tech stack
+- **Flask** — minimal Python web service.
+- **google-cloud-storage** — issues v4 signed URLs and verifies objects.
+- **python-dotenv** — loads config from `.env`.
+- **Google Cloud Storage** — one private bucket with public access prevention.
+
+---
+
+## Setup
+
+```bash
+# Install dependencies
+pip install flask google-cloud-storage python-dotenv
+```
+
+Create a `.env` file:
+
+```
+GCS_BUCKET=your-bucket-name
+GCS_PROJECT=your-project-id
+GOOGLE_APPLICATION_CREDENTIALS=signer-key.json
+```
+
+`signer-key.json` is a service-account key with `roles/storage.objectAdmin` on the bucket. **Never commit it** — it is a credential.
+
+```bash
+python app.py   # serves on http://127.0.0.1:5000
+```
+
+---
+
+## Honest limitations
+- **In-memory metadata.** Records live in a list and reset on every restart. Production would persist to a real database (Postgres, Firestore) so records survive.
+- **No authentication.** Anyone who can reach the API can request a signed URL. Production would gate `/upload-url` behind auth so only legitimate clients get URLs.
+- **Single small file per URL.** No resumable, multipart, or chunked uploads.
+- **Local dev server.** Runs on Flask's development server; production would use a proper WSGI server (gunicorn) behind a real host.
+- **Service-account key on disk.** Fine for local; production would prefer workload identity / IAM signing over a downloaded key.

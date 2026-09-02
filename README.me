@@ -1,6 +1,6 @@
 # Pre-Signed URL Upload Service
 
-A small backend that issues **time-limited signed URLs** so a client uploads files **directly into a private Google Cloud Storage bucket**, then notifies the backend — which verifies the upload and records its metadata.
+A small backend that issues **time-limited presigned URLs** so a client uploads files **directly into a private Backblaze B2 bucket**, then notifies the backend — which verifies the upload and records its metadata.
 
 The bucket never goes public, and the file bytes never pass through the API. The API only issues permission and records what landed.
 
@@ -16,15 +16,15 @@ This is the same shape as a connector pipeline: **client → upload to storage �
    │        │   { filename }               │   Flask API  │
    │        │                              │              │
    │        │   ◀─────────────────────────  │  - signs URL │
-   │ Client │      signed PUT URL + expiry │  - records   │
+   │ Client │      presigned PUT URL + TTL │  - records   │
    │        │                              │    metadata  │
    │        │                              └──────┬───────┘
    │        │                                     │ (verifies via
-   │        │   2. PUT file (direct)              │  blob.exists)
+   │        │   2. PUT file (direct)              │  head_object)
    │        │  ─────────────────────────────────┐ │
    │        │                                    ▼ ▼
    │        │                          ┌────────────────────┐
-   │        │  ◀───── 200 OK ───────── │  Private GCS bucket │
+   │        │  ◀───── 200 OK ───────── │  Private B2 bucket  │
    │        │                          └────────────────────┘
    │        │
    │        │   3. POST /complete
@@ -33,27 +33,27 @@ This is the same shape as a connector pipeline: **client → upload to storage �
                                                 records metadata)
 ```
 
-The big file travels **client → bucket** on its own lane. The API only ever handles small messages: the signed URL going out, and the "done" notification coming back.
+The big file travels **client → bucket** on its own lane. The API only ever handles small messages: the presigned URL going out, and the "done" notification coming back.
 
 ---
 
 ## Endpoints
 
 | Method | Path          | Purpose                                                        |
-|--------|---------------|---------------------------------------------------------------|
-| POST   | `/upload-url` | Issue a time-limited PUT signed URL for a given filename.      |
-| POST   | `/complete`   | Client notifies "done"; backend verifies the object + records.|
-| GET    | `/files`      | List recorded uploads (in-memory).                            |
+|--------|---------------|-----------------------------------------------------------------|
+| POST   | `/upload-url` | Issue a time-limited PUT presigned URL for a given filename.    |
+| POST   | `/complete`   | Client notifies "done"; backend verifies the object + records.  |
+| GET    | `/files`      | List recorded uploads (in-memory).                              |
 
 ### Example
 
 ```bash
-# 1. Ask for a signed URL
+# 1. Ask for a presigned URL
 curl -X POST http://127.0.0.1:5000/upload-url \
   -H "Content-Type: application/json" \
   -d '{"filename": "report.pdf"}'
 
-# → { "upload_url": "https://storage.googleapis.com/...", "expires_in_minutes": 15 }
+# → { "upload_url": "https://s3.us-east-005.backblazeb2.com/...", "expires_in_minutes": 15 }
 
 # 2. Upload the file directly to the bucket using that URL
 curl -X PUT --upload-file report.pdf "PASTE_UPLOAD_URL_HERE"
@@ -71,41 +71,30 @@ curl -X POST http://127.0.0.1:5000/complete \
 ## Design decisions (the "why")
 
 ### Why upload direct-to-bucket instead of routing through the API?
-Routing the file through the API means every byte of every upload travels into the server and back out to storage. The server's bandwidth, memory, and time are consumed during the transfer, and it becomes a bottleneck under load. Issuing a signed URL offloads the heavy transfer to a direct **client → storage** path. The API stays light because it only hands out permission and records metadata — it scales no matter how large the files get.
+Routing the file through the API means every byte of every upload travels into the server and back out to storage. The server's bandwidth, memory, and time are consumed during the transfer, and it becomes a bottleneck under load. Issuing a presigned URL offloads the heavy transfer to a direct **client → storage** path. The API stays light because it only hands out permission and records metadata — it scales no matter how large the files get.
 
 ### Why a private bucket + TTL?
-This is **least-privilege + time-boxed access.** The bucket is default-deny: nothing is reachable without a valid signed URL. Each URL is scoped to **one operation (PUT) on one object**, and it expires after a short window (15 minutes here). If a URL leaks, it is useless within minutes and only ever allowed a single write to a single file. Public buckets give no such control — anyone could read or overwrite anything.
+This is **least-privilege + time-boxed access.** The bucket is default-deny: nothing is reachable without a valid presigned URL. Each URL is scoped to **one operation (PUT) on one object**, and it expires after a short window. If a URL leaks, it is useless within minutes and only ever allowed a single write to a single file. Public buckets give no such control — anyone could read or overwrite anything.
 
 ### Why verify on `/complete` instead of trusting the client?
-The client *claims* it uploaded, but the backend confirms with `blob.exists()` — a real call to GCS — before recording anything. A request for an object that was never uploaded returns `404`. The backend never blindly trusts the client's word.
+The client *claims* it uploaded, but the backend confirms with `head_object` — a real call to B2 — before recording anything. A request for an object that was never uploaded returns `404`. The backend never blindly trusts the client's word.
 
 ### ETL/contract framing
-The signed URL is effectively a **contract**: it specifies exactly the object path, the allowed verb, and the expiry, all cryptographically signed. GCS verifies that contract on every request. Nothing secret travels in the URL — only verifiable proof that the service authorized those exact terms.
+The presigned URL is effectively a **contract**: it specifies exactly the object path, the allowed verb, and the expiry, all cryptographically signed. B2 verifies that contract on every request. Nothing secret travels in the URL — only verifiable proof that the service authorized those exact terms.
 
 ---
 
 ## How signing works (under the hood)
-The service account has a **private/public key pair**. The API signs the URL's terms (path + verb + expiry) with the **private key** (held only in `signer-key.json`). When the request reaches GCS, GCS verifies the signature using the account's **public key**, which it already holds. Any tampering — a changed filename, a stretched expiry — breaks the signature and the request is rejected. The private key never leaves the server; no credentials are exposed to the client.
 
----
-
-## S3 / AWS equivalent
-The same pattern exists on AWS S3, under a different name:
-
-| Concept            | GCS (this project)              | AWS S3                              |
-|--------------------|---------------------------------|-------------------------------------|
-| The signed link    | "signed URL"                    | "pre-signed URL"                    |
-| Generate it (Python)| `blob.generate_signed_url(...)`| `boto3` `generate_presigned_url(...)`|
-
-Same mechanism (a time-limited, signed, single-operation URL into private storage), different vocabulary and SDK.
+B2's application key is a **key ID + secret key pair**, used the same way an AWS access key pair is. The API signs the URL's terms (path + verb + expiry) with the **secret key** using AWS SigV4 — B2's S3-compatible endpoint speaks the same signing protocol as S3. When the request reaches B2, B2 verifies the signature using its copy of the secret key. Any tampering — a changed filename, a stretched expiry — breaks the signature and the request is rejected. The secret key never leaves the server; no credentials are exposed to the client.
 
 ---
 
 ## Tech stack
 - **Flask** — minimal Python web service.
-- **google-cloud-storage** — issues v4 signed URLs and verifies objects.
+- **boto3** — the AWS SDK, used against B2's S3-compatible endpoint to issue presigned URLs and verify objects.
 - **python-dotenv** — loads config from `.env`.
-- **Google Cloud Storage** — one private bucket with public access prevention.
+- **Backblaze B2** — one private bucket, accessed via its S3-compatible API.
 
 ---
 
@@ -113,18 +102,27 @@ Same mechanism (a time-limited, signed, single-operation URL into private storag
 
 ```bash
 # Install dependencies
-pip install flask google-cloud-storage python-dotenv
+pip install -r requirements.txt
 ```
+
+### Getting a B2 application key
+1. Log into the [Backblaze B2 console](https://secure.backblaze.com/b2_buckets.htm).
+2. Pick (or create) the bucket you want to use — it must stay **private**.
+3. Go to **App Keys** → **Add a New Application Key**.
+4. Scope the key to that one bucket, with **Read and Write** permissions.
+5. Copy the **keyID** and **applicationKey** shown — the secret is only shown once.
+6. Note your bucket's **S3 Endpoint** (shown on the bucket details page), e.g. `s3.us-east-005.backblazeb2.com`.
 
 Create a `.env` file:
 
 ```
-GCS_BUCKET=your-bucket-name
-GCS_PROJECT=your-project-id
-GOOGLE_APPLICATION_CREDENTIALS=signer-key.json
+B2_KEY_ID=your-key-id
+B2_APPLICATION_KEY=your-application-key
+B2_BUCKET_NAME=your-bucket-name
+B2_ENDPOINT_URL=https://s3.us-east-005.backblazeb2.com
 ```
 
-`signer-key.json` is a service-account key with `roles/storage.objectAdmin` on the bucket. **Never commit it** — it is a credential.
+`B2_APPLICATION_KEY` is a credential. **Never commit it** — it only lives in `.env`, which is gitignored.
 
 ```bash
 python app.py   # serves on http://127.0.0.1:5000
@@ -132,9 +130,22 @@ python app.py   # serves on http://127.0.0.1:5000
 
 ---
 
+## S3 / AWS equivalent
+Because B2 speaks the S3 API directly, this is no longer an analogy — it's the literal SDK:
+
+| Concept              | This project (B2)                          |
+|-----------------------|--------------------------------------------|
+| The presigned link    | "presigned URL"                            |
+| Generate it (Python)  | `s3_client.generate_presigned_url(...)`    |
+| Verify it exists      | `s3_client.head_object(...)`               |
+
+Same mechanism (a time-limited, signed, single-operation URL into private storage) as vanilla AWS S3 — just pointed at B2's endpoint.
+
+---
+
 ## Honest limitations
-- **In-memory metadata.** Records live in a list and reset on every restart. Production would persist to a real database (Postgres, Firestore) so records survive.
-- **No authentication.** Anyone who can reach the API can request a signed URL. Production would gate `/upload-url` behind auth so only legitimate clients get URLs.
+- **In-memory metadata.** Records live in a list and reset on every restart. Production would persist to a real database (Postgres, etc.) so records survive.
+- **No authentication.** Anyone who can reach the API can request a presigned URL. Production would gate `/upload-url` behind auth so only legitimate clients get URLs.
 - **Single small file per URL.** No resumable, multipart, or chunked uploads.
 - **Local dev server.** Runs on Flask's development server; production would use a proper WSGI server (gunicorn) behind a real host.
-- **Service-account key on disk.** Fine for local; production would prefer workload identity / IAM signing over a downloaded key.
+- **Long-lived application key on disk.** Fine for local dev via `.env`; production would prefer short-lived, scoped credentials pulled from a secrets manager.
